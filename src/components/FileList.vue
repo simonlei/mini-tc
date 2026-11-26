@@ -185,7 +185,8 @@ const props = defineProps({
   // Show entries the backend flagged as hidden (dotfiles, hidden/system
   // attributes). The backend ALWAYS returns them — the filter lives here so
   // toggling the switch is instant and costs no directory re-listing.
-  showHidden: { type: Boolean, default: false },
+  // Default ON: dotfiles are listed (dimmed) unless the user turns them off.
+  showHidden: { type: Boolean, default: true },
   // Live column widths, owned by viewState.js. Passed in (rather than imported)
   // so this component stays a pure view and the panel can drive it.
   colWidths: { type: Object, default: () => ({}) },

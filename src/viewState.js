@@ -22,6 +22,18 @@ import { normalizeActivePanel } from "./startupFocus.js";
 /// Config file name → ~/.minitc/view-state.json
 const CONFIG_KEY = "view-state";
 
+/// Config schema version. Bump it whenever a field's DEFAULT changes, so an
+/// old on-disk config doesn't pin the previous default forever: `sanitize()`
+/// only trusts a stored value that was written by a build whose default
+/// already matched the current one.
+///
+/// v2 — `showHidden` flipped from "hide" to "show". Configs written before
+/// this carried `showHidden: {left:false,right:false}` as the *default*,
+/// not as a deliberate user choice, so honouring them would keep hiding
+/// dotfiles indefinitely. Legacy files therefore fall back to the new
+/// default; v2+ files keep whatever the user explicitly picked.
+const SCHEMA_VERSION = 2;
+
 /// Resizable columns. `found` is excluded: it's a search-results-only marker
 /// column, present in at most one panel at a time, so making it user-resizable
 /// would only add a knob nobody has a use for.
@@ -68,7 +80,13 @@ export const SORT_DIRECTIONS = [
 // legitimate thing to want. Column widths ARE global — a 300px Size column
 // means the same thing in both panels, and having them differ would just look
 // like a bug.
-export const showHidden = ref({ left: false, right: false });
+//
+// Default is ON: dotfiles (`.git`, `.env`, …) and Windows hidden/system
+// entries are listed from the start. A file manager that hides `.git` by
+// default just leaves the user wondering whether the folder even exists;
+// showing them (dimmed, see `.is-hidden`) keeps the listing honest. `Ctrl+H`
+// still hides them per panel whenever a clean directory is preferred.
+export const showHidden = ref({ left: true, right: true });
 export const columnWidths = ref({ ...DEFAULT_COLUMN_WIDTHS });
 
 // Applied to newly created tabs. Existing tabs keep whatever sort they were
@@ -111,7 +129,11 @@ function sanitize(raw) {
   const out = {};
   if (raw && typeof raw === "object") {
     const sh = raw.showHidden;
-    if (sh && typeof sh === "object") {
+    // Only honour the stored value if the file was written by a build whose
+    // default already matched the current one (see SCHEMA_VERSION). An older
+    // file stores the previous default, not a user decision, so it must not
+    // outrank the current default.
+    if (sh && typeof sh === "object" && Number(raw.schemaVersion) >= SCHEMA_VERSION) {
       out.showHidden = { left: sh.left === true, right: sh.right === true };
     }
     const cw = raw.columnWidths;
@@ -159,13 +181,20 @@ export async function loadViewState() {
     try {
       const raw = await loadConfig(CONFIG_KEY);
       if (raw) {
-        const s = sanitize(JSON.parse(raw));
+        const parsed = JSON.parse(raw);
+        const s = sanitize(parsed);
         if (s.showHidden) showHidden.value = s.showHidden;
         if (s.columnWidths) columnWidths.value = s.columnWidths;
         if (s.defaultSortColumn) defaultSortColumn.value = s.defaultSortColumn;
         if (s.defaultSortDirection) defaultSortDirection.value = s.defaultSortDirection;
         if (s.preview) previewRestore.value = s.preview;
         if (s.activePanel) savedActivePanel.value = s.activePanel;
+        // One-time upgrade write. A file written by an older build has no
+        // `schemaVersion`, so `sanitize` ignored its stale `showHidden` (the
+        // old default) and the live state above is the new default. Write
+        // the file back once so disk matches screen — from here on the
+        // user's own choice (Ctrl+H / the settings dialog) is what sticks.
+        if (Number(parsed?.schemaVersion) !== SCHEMA_VERSION) persist();
       }
     } catch (e) {
       // A corrupt view-state must never block startup — defaults are fine.
@@ -179,6 +208,7 @@ function persist() {
   saveConfig(
     CONFIG_KEY,
     JSON.stringify({
+      schemaVersion: SCHEMA_VERSION,
       showHidden: showHidden.value,
       columnWidths: columnWidths.value,
       defaultSortColumn: defaultSortColumn.value,
