@@ -71,8 +71,8 @@
         <h3>{{ updateDialog.title }}</h3>
         <p>{{ updateDialog.body }}</p>
         <div class="update-dialog-actions">
-          <button v-if="updateDialog.showDownload" class="btn-primary" @click="downloadUpdate">下载更新</button>
-          <button class="btn-secondary" @click="updateDialog.visible = false">关闭</button>
+          <button v-if="updateDialog.showInstall" class="btn-primary" @click="downloadUpdate">安装</button>
+          <button class="btn-secondary" @click="updateDialog.visible = false">{{ updateDialog.showInstall ? '稍后' : '关闭' }}</button>
         </div>
       </div>
     </div>
@@ -334,6 +334,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import { check } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
+import { shouldAutoCheckOnStartup, classifyUpdateCheck } from "./updatePrompt.js";
 import { mark, track } from "./bootLog.js";
 import {
   previewMapping,
@@ -841,7 +842,7 @@ const updateDialog = ref({
   visible: false,
   title: "",
   body: "",
-  showDownload: false,
+  showInstall: false,
 });
 
 let pendingUpdate = null;
@@ -907,30 +908,43 @@ async function initTheme() {
 }
 
 // ── Update checking ──
+//
+// 安装包每次启动自动查一次（开发服务器不查，见 updatePrompt.js）。有新版本
+// 才弹出「是否安装」；没更新或拉清单失败都保持安静。菜单里的「检查更新」
+// 走同一条路径，但会把「已是最新」和失败说出来。
 
-async function checkUpdate() {
+function applyUpdateOutcome(outcome, update) {
+  if (outcome.kind === "install-prompt") {
+    pendingUpdate = update;
+    updateStatus.value = "";
+    updateDialog.value = {
+      visible: true,
+      title: outcome.title,
+      body: outcome.body,
+      showInstall: true,
+    };
+    return;
+  }
+  pendingUpdate = null;
+  if (outcome.kind === "up-to-date") {
+    updateStatus.value = "已是最新版本";
+    setTimeout(() => { updateStatus.value = ""; }, 3000);
+  } else if (outcome.kind === "failed") {
+    updateStatus.value = "检查更新失败";
+    setTimeout(() => { updateStatus.value = ""; }, 3000);
+  }
+}
+
+async function checkUpdate(automatic = false) {
   helpMenuOpen.value = false;
-  updateStatus.value = "正在检查更新...";
+  if (!automatic) updateStatus.value = "正在检查更新...";
 
   try {
     const update = await check();
-    if (update) {
-      pendingUpdate = update;
-      updateStatus.value = "";
-      updateDialog.value = {
-        visible: true,
-        title: `发现新版本 v${update.version}`,
-        body: update.body || `当前版本可升级到 ${update.version}。`,
-        showDownload: true,
-      };
-    } else {
-      updateStatus.value = "已是最新版本";
-      setTimeout(() => { updateStatus.value = ""; }, 3000);
-    }
+    applyUpdateOutcome(classifyUpdateCheck({ automatic, update, error: null }), update);
   } catch (e) {
-    updateStatus.value = "检查更新失败";
     console.error("Update check failed:", e);
-    setTimeout(() => { updateStatus.value = ""; }, 3000);
+    applyUpdateOutcome(classifyUpdateCheck({ automatic, update: null, error: e }), null);
   }
 }
 
@@ -997,6 +1011,9 @@ onMounted(() => {
     "app:getVersion",
     getVersion().then((v) => { appVersion.value = v; }).catch(() => {})
   );
+  if (shouldAutoCheckOnStartup(import.meta.env.DEV)) {
+    track("app:update-check", checkUpdate(true));
+  }
 });
 
 // Panel split ratio
@@ -2998,6 +3015,9 @@ onUnmounted(() => {
   font-size: 13px;
   color: var(--text-dim);
   line-height: 1.5;
+  white-space: pre-wrap;
+  max-height: 240px;
+  overflow: auto;
 }
 
 .update-dialog-actions {

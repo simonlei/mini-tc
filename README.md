@@ -86,7 +86,7 @@ Windows、macOS、Linux 都能用。左右各一栏，键盘操作优先：复�
 - **配置 → 通用设置**：隐藏文件、预览时置顶等应用级选项。
 - **配置 → 文件预览设置**：把文本、图片、视频、PDF、Word 文档这五种预览方式和各自的后缀列出来，每种都可以增删后缀、单独重置或整体恢复默认。同一个后缀只能属于一种预览方式，添加时若已被别的方式占用会提示先从那里移除；不在任何列表里的后缀显示「暂不支持预览该格式」，可用「按文本预览」把它加进文本列表。设置保存在 `~/.minitc/preview-extensions.json`，启动时会读取旧的 `text-preview-extensions.json` 作为文本列表。
 - **配置 → 快捷键设置**：查看和修改全部快捷键。可按名称或按键搜索，一个命令可以绑多个键，冲突会标出来。
-- **帮助 → 检查更新**：已安装的版本可以在这里升级。
+- 每次启动会检查是否有新版本；有的话询问是否安装。**帮助 → 检查更新** 也可以随时手动检查。
 
 ## 快捷键
 
@@ -175,7 +175,7 @@ npx tauri dev
 1. 同时改 `package.json` 和 `src-tauri/tauri.conf.json` 里的版本号。
 2. 提交后打 tag 并推送：`git tag v0.x.0 && git push github v0.x.0`。
 3. GitHub Actions 构建 Windows / macOS / Linux 安装包，发布到 [GitHub Releases](https://github.com/simonlei/mini-tc/releases)，并生成带签名的更新清单。
-4. 已安装的用户在 **帮助 → 检查更新** 里升级。
+4. 已安装的用户下次启动时会被询问是否安装；也可以在 **帮助 → 检查更新** 里手动升级。
 
 本地构建与签名密钥的命令见 [INTERNALS.md](INTERNALS.md)。
 
