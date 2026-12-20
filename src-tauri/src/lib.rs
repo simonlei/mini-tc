@@ -5,6 +5,7 @@ use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use tauri::Emitter;
 
+pub mod asr;
 mod atomic_file;
 mod dedup;
 mod imagemeta;
@@ -196,7 +197,7 @@ fn get_home_dir() -> Result<String, String> {
         .ok_or_else(|| "Could not determine home directory".to_string())
 }
 
-fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     // Try USERPROFILE (Windows) or HOME (Unix)
     #[cfg(windows)]
     {
@@ -5257,6 +5258,12 @@ pub fn run() {
             get_archive_tools,
             extract_archive,
             add_to_archive,
+            asr::commands::asr_supported,
+            asr::commands::asr_model_status,
+            asr::commands::download_asr_model,
+            asr::commands::delete_asr_model,
+            asr::commands::generate_subtitle,
+            asr::commands::cancel_subtitle_generation,
             boot_timings,
         ])
         .run(tauri::generate_context!())

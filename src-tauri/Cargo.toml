@@ -42,6 +42,43 @@ arboard = "3"
 # unbreaks the build. Remove once the tauri chain moves off schemars 0.8.
 indexmap = { version = "1.9", features = ["std"] }
 
+# ── 语音识别（字幕自动生成）──
+#
+# 目前只在 Windows 上启用。其它平台走 stub 实现（见 src/asr/mod.rs），
+# 依赖不进它们的编译单元，因此既不会下载 sherpa-onnx 的预编译归档
+# （Windows 侧 130 MB），也不会把 onnxruntime 链进二进制。
+#
+# sherpa-onnx 默认静态链接：build.rs 自动下载与目标平台匹配的预编译静态库
+# （含 onnxruntime），产物不依赖任何外部 .dll。代价是二进制增加约 19 MB。
+# 国内网络下载该归档可能失败，可用 SHERPA_ONNX_ARCHIVE_DIR 指向本地存放的
+# 归档目录（文件名须与自动下载时一致）。
+#
+# 下沉到 target 段是关键：依赖若留在 [dependencies]，macOS / Linux 也会去
+# 编译 sherpa-onnx —— 前者会在 release 链接期报 undefined symbol
+# （___isPlatformVersionAtLeast），后者则白白多下一份 130 MB 归档。
+[target.'cfg(windows)'.dependencies]
+sherpa-onnx = "2.0.4"
+# 纯 Rust 的音频解封装/解码。feature 必须显式开 isomp4 与 aac —— 默认
+# feature 不含这两项，而 mp4 是最常见的视频容器、其音轨几乎都是 AAC，
+# 不开则 mp4 直接探测失败。
+symphonia = { version = "0.5", features = ["isomp4", "aac", "mkv", "mp3", "pcm", "wav"] }
+# 16 kHz 重采样（ASR 模型的输入采样率）。用 FFT 重采样器而非线性插值。
+rubato = "0.16"
+
+# 模型文件的 SHA-256 校验。sha2 此前已作为 tauri-plugin-updater 的传递
+# 依赖存在于 Cargo.lock 中，显式声明不增加编译量。各平台都要（下载器不碰
+# sherpa-onnx），故放在通用段。
+sha2 = "0.10"
+# 下载模型文件。reqwest 此前已作为 tauri-plugin-updater 的传递依赖存在于
+# Cargo.lock 中（含 rustls），这里只额外开 "stream" feature 以便边下边读、
+# 回传进度 —— 它只引入 tokio/fs 与 futures-util，两者都已在树里，不新增
+# 编译量。显式关掉 default-features 是为了避免拉入 native-tls。
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "http2", "charset"] }
+# reqwest 的 `bytes_stream()` 返回 `impl Stream`，要用 `StreamExt::next()` 逐块读
+# 就得能拿到这个 trait。futures-util 已在树里（reqwest 依赖它），显式声明
+# 不增加编译量。
+futures-util = "0.3"
+
 # In-process patch of the `drag` crate (vendored at src-tauri/vendor/drag) it
 # depends on. The upstream crate advertises only a single DROPEFFECT (MOVE *or*
 # COPY); that's fine against Explorer, but our own wry webview drop target

@@ -14,6 +14,7 @@
 - [删除与撤销](#删除与撤销)
 - [批量重命名](#批量重命名)
 - [文件属性与视频元数据](#文件属性与视频元数据)
+- [字幕自动生成](#字幕自动生成)
 - [配置落盘与窗口几何](#配置落盘与窗口几何)
 - [开发环境](#开发环境)
 - [前端测试](#前端测试)
@@ -333,6 +334,112 @@ ISO BMFF 这一支只认**图像 brand**（`imagemeta::IMAGE_BRANDS`：heic / he
 **格式化的唯一实现。** 时长与码率的格式化原本是 `VideoPreview.vue` 里的本地 `fmtTime`。属性窗口也要显示时长，再抄一份就会出现「同一个视频，预览里 01:30、属性里 1:30」这种漂移 —— 与当初 `formatBytes` 有 8 份副本是同一类问题。所以把语义原样搬进 `src/format.js`（`formatDuration` / `formatBitrate`），两个调用点都从那里取。码率按十进制换算（1 kbps = 1000 bps），与容器自己的口径一致。
 
 测试见 `scripts/file-properties-check.mjs`（跨文件接缝 + 21 个变异臂）与 `scripts/format-duration-check.mjs`（纯函数表 + 对照臂 + 8 个变异臂）。
+
+## 字幕自动生成
+
+把视频里的语音识别成中文字幕，产出 `.srt` 写到视频同目录。代码在 `src-tauri/src/asr/`，前端在 `src/asrGate.js` + `src/components/PluginSettingsDialog.vue` + `VideoPreview.vue`。
+
+**产出物落在视频同目录、且与视频同名**，于是现有的字幕探测（`subtitleGate.js` 的 `subtitleCandidates`）零改动就能捡到它 —— 前端的字幕渲染部分一行没动。这是整个功能能做得这么省的关键。
+
+### 引擎选型：SenseVoice，不是 Whisper
+
+中文场景下 Whisper 系明显吃亏。同一批 184 段中文测试集、同机 CPU 微平均字错率（CER）：
+
+| 方案 | 中文 CER | 体积 | CPU 速度 |
+|------|---------|------|---------|
+| **SenseVoice int8** | **8.0%** | 228 MB | ~27× 实时 |
+| Paraformer | 9.9% | 237 MB | ~27× 实时 |
+| whisper.cpp small | 22.1% | 244 MB | 较慢 |
+| whisper.cpp large-v3-turbo | 23.2% | 809 MB+ | 更慢 |
+
+选 **sherpa-onnx crate 2.0.4**（Apache-2.0）而不是 whisper-rs：whisper-rs 要编译 C++（cmake + bindgen），本机与 CI 都没装 cmake；sherpa-onnx 默认**静态链接**并由 build.rs 自动下载预编译归档，CI 零额外工具链配置。sherpa-onnx 官方还自带 `generate-subtitles.py`，「VAD 切段 → 逐段识别 → 出 SRT」是官方盖章的流程。
+
+### 实测数据（本机跑通，非估算）
+
+| 指标 | 值 |
+|------|-----|
+| 静态链接后二进制体积 | 19.0 MB（含 onnxruntime，模型不含） |
+| 识别速度 | RTF 0.037，约 27× 实时（5.59s 音频耗时 0.21s） |
+| 模型加载 | 0.95s |
+| 228 MB 模型下载 | ModelScope 实测 9.8s（24 MB/s） |
+| 模型 SHA-256 | 与上游官方公布值逐字节一致 |
+| 实际输出 | `开饭时间早上9点至下午5点。` + token 级时间戳 |
+
+### 平台：只做 Windows
+
+依赖下沉到 `[target.'cfg(windows)'.dependencies]`：
+
+```toml
+[target.'cfg(windows)'.dependencies]
+sherpa-onnx = "2.0.4"
+symphonia = { version = "0.5", features = ["isomp4", "aac", "mkv", "mp3", "pcm", "wav"] }
+rubato = "0.16"
+```
+
+**这一点实测验证过**：`cargo metadata --filter-platform x86_64-apple-darwin` 显示 macOS 的依赖树里不含 `sherpa-onnx` / `sherpa-onnx-sys` / `symphonia`。因此 macOS / Linux 构建**不会**触发 sherpa-onnx-sys 的 build.rs（不下载那 130 MB 归档），onnxruntime 也不进二进制 —— 那两个平台的体积与现在完全一致，现有功能不受影响。
+
+macOS 排除的**四条硬伤**（不是「可能有风险」）：
+
+1. release 构建链接失败 —— Rust 传 `-nodefaultlibs`，clang 的 `libclang_rt.osx.a` 不会自动加入；onnxruntime 的 CoreML 代码有 `@available` 检查，降级成对 `___isPlatformVersionAtLeast` 的调用。std 自 1.91 起有该符号的弱定义，但 release 的 LTO 会丢掉它 → **dev 能过、release 报 undefined symbol**。多个 ORT + Rust 项目（docling-onnx、ort-sys、aidaemon）都踩过。
+2. sherpa-onnx-sys 自己不补这些链接项 —— 它的 build.rs 在 macOS 上只加 `c++` 与 `Foundation`，不加 CoreML 框架、不加 `clang_rt.osx`。
+3. 运行时 libc++ 符号缺失 —— 静态链接把 onnxruntime 的 C++ 编进可执行文件，`std::to_chars(double)` 需 macOS 13.3+，旧系统启动即崩。
+4. 官方预编译归档不含 CoreML EP，arm64 slice 继承 universal2 构建，实测比 arm64-only 慢约 3 倍。
+
+代码结构上已为将来预留：`asr/mod.rs` 用 `#[cfg(windows)]` / `#[cfg(not(windows))]` 分成 `real.rs` 与 `platform` stub 两支，非 Windows 平台的命令照常注册但返回「当前平台暂不支持」；前端用 `asr_supported()` 决定是否显示入口。
+
+### 模型下载
+
+模型**不进安装包**，运行时下载到 `~/.minitc/models/`：
+
+```
+~/.minitc/models/sense-voice/{model.int8.onnx,tokens.txt}
+~/.minitc/models/vad/silero_vad.onnx
+```
+
+每个文件配多个候选源，逐个尝试，SHA-256 校验通过才落到最终路径（不通过就删临时文件换下一个源）。已就绪则跳过 —— 重复点「下载」不会重下。
+
+**源的选择有坑**：
+
+- SenseVoice 用 ModelScope 仓库 `pengzhendong/sherpa-onnx-sense-voice-zh-en-ja-ko-yue`。**不要用 `iic/SenseVoiceSmall`** —— 那是 PyTorch 格式（`model.pt` 936 MB），onnxruntime 读不了。
+- VAD 用 `xnnehang/k2-fsa-silero-vad`（643,854 字节）。**不要用社区的 `silero-vad-onnx`** —— 那是 v4/v5，文件大小不同（2.3 MB），与 sherpa-onnx 的接口不匹配。
+
+### 四个必须知道的实现约束
+
+1. **VAD 必须按 512 样本分块喂入。** 整块喂会漏掉绝大部分语音 —— 实测整块喂 5.59s 只切出最后 0.34s，改分块后正确切出完整语音。症状有迷惑性：识别本身完全正常，只有分段结果不对，容易误判成 VAD 模型坏了。根因是 VAD 内部按窗口推进状态机，一次灌入整块时只有末尾那一帧被正确处理。
+2. **symphonia 必须开 `isomp4` + `aac` feature。** 默认 feature 只含 wav/mkv/ogg/mp3，**不含** mp4 与 AAC —— 而 mp4 是最常见的视频容器、其音轨几乎都是 AAC，不开则 mp4 直接探测失败。
+3. **mp4 + AAC 的声道数要从解码后的 `spec.channels.count()` 取**，不能用 `params.channels`。symphonia 0.5 的 `esds.fill_codec_params()` 只填 `codec` 与 `extra_data`，**不填 channels** —— 这是上游限制，不是用法问题。若按 1 声道兜底，立体声 AAC 会被当成单声道处理，交错数据错位，解出来全是噪声。
+4. **畸形文件会让解码器死循环，必须有守卫。** 一个 stsz 语义写错的 mp4 让 symphonia 的解复用器陷入 `next_packet()` 不断返回 `DecodeError` 的死循环：识别线程永远占着引擎锁，用户连「取消」都做不到，实测挂死 15 分钟。修复是两道闸 —— 连续解码失败超 1000 次就放弃；解码出的采样数超「文件大小 × 16」就中止。同一个畸形文件修复后 1 秒内返回明确错误。**用户手里有截断的下载、损坏的相机文件是很常见的**，这不是假想场景。
+
+### 其它坑
+
+- **模型已就绪时打开开关，界面会卡在「下载中 0%」**（已修）。前端 `startDownload()` 无条件把 `downloading` 设为 `true` 再调后端；而后端在「已就绪」时是**秒回**（同步发 `download-done`、不 spawn 下载任务），不会发进度事件 —— 于是没人收掉那个「下载中」标记，界面永远停在 0%。修法是**调后端之前自己先问一次状态**，已就绪就不下载。判定抽到 `src/asrModelState.js` 的 `shouldStartDownload()`，前端与判据脚本共用一份实现。
+  - 注意判定必须是 `installed !== true` 而不是 `!installed` —— 后者在「状态还没查出来」（undefined）时会误判成「已就绪」而跳过下载，用户点了开关却什么都没发生。
+- **「状态未知」不能显示成「未下载」**（已修，这是用户实际遇到的「每次打开插件设置都要我下载」）。前端把 `installed` 的初值当成了「没下载」，而状态查询要读 239 MB 的模型文件（算 SHA-256），这段时间里面板显示的是「模型尚未下载…立即下载」，用户一看就点下载 —— 于是真的开始下载。修法是加 `statusLoaded`：查完之前显示「正在检查模型状态…」，只有确认没下载才显示「立即下载」。
+  - 配套的后端改动同样重要：**状态查询不该每次重算哈希**。算一次 239 MB 的 SHA-256 在 debug 构建下要 **3.3 秒**（release 约 0.13 秒），而状态查询会被频繁调用（打开面板、每次预览视频、每次切开关）。修法是缓存校验记录到 `~/.minitc/models/verified.txt`（含大小 + 修改时间 + 哈希），大小与修改时间都没变就复用结论。实测：**3.3 秒 → 0.2 毫秒**。
+  - 记录以「大小 + 修改时间」为键是构建系统的标准做法，但有个前提：**拿不到修改时间时一律不信任记录**（否则文件被换成同样大小的另一个文件会漏过去）。所以 `Verified::matches` 里 `mtime.is_some()` 是硬条件。
+  - **`asr_supported()` 不该查模型状态** —— 它问的是「这个平台支持吗」，跟模型在不在磁盘上无关。原先它顺手调了 `model_status()`，于是这个最轻量的调用也顺带哈希了 239 MB。
+  - **`model_status()` 不能阻塞在引擎锁上**。识别全程持有 `ENGINE` 锁（一次 1 小时视频的识别可能持续几分钟），而状态查询会去抢那把锁 —— 识别进行中打开插件面板会把界面拖死。改用原子量 `ENGINE_LOADED` 记录「引擎是否已加载」，`reset_engine` 改用 `try_lock`（抢不到说明识别正在跑，那时引擎正被使用，丢不了）。
+- **模型目录必须与其它配置用同一个主目录解析**。`asr::models_root()` 原先自己读环境变量、且**优先 `HOME`**，而项目其它地方（`home_dir()`）在 Windows 上优先 `USERPROFILE`。两者不一致时模型会落到与配置文件不同的目录 —— 于是「明明下载好了，界面却说没下载」。现在统一走 `crate::home_dir()`。
+- **symphonia 0.5 与 0.6+ 的 API 差异不小**，按 0.6+ 的记忆写会编译不过。0.5 里 `CodecParameters` 是结构体（不是枚举）、没有 `TrackType`、解码器走 `make()`（不是 `make_audio_decoder()`）、`SampleBuffer` 在 `core::audio` 且 `new()` 收帧数、`Packet.track_id` 是私有字段要用方法取。
+- **rubato 0.16** 的 `FftFixedIn::new` 收 **5 个参数**（多一个子块数）；`process()` 要求**每个声道都喂满块大小**，静音声道也要给等长的零数组，否则报 `Insufficient buffer size`。
+- **链接器裁剪会让体积测量失真。** 只引用纯 Rust 结构体时，onnxruntime 的符号被全部裁掉，测出 130 KB；必须真正调用到 `OfflineRecognizer::create()` 才测得准值 19 MB。
+- **sherpa-onnx-sys 的 build.rs 用 ureq 下载归档，不走系统代理配置。** CI 直连 GitHub 没问题，但国内开发者本地构建会失败（`Proxy failed to connect`）。可用 `SHERPA_ONNX_ARCHIVE_DIR` 指向本地存放的归档目录（文件名须与自动下载时一致）。归档 Windows 侧 130 MB。
+- **进度回调一开始用「已完成的语音段数」，前端算不出百分比**（不知道总共多少段）。改成「已处理的音频位置（秒）」+「音频总时长」，前端直接相除。
+
+### 判据
+
+`scripts/asr-gate-check.mjs`（55 项：纯逻辑 + 对照臂 + 静态断言）与 `scripts/asr-gate-mutation.mjs`（13 个变异全部被捕获）验证并发守卫与接线。守卫与 `subtitleGate.js` 同构 —— 用对象身份而非序号，理由见那份文件的注释。
+
+`scripts/asr-model-state-check.mjs`（25 项）与 `scripts/asr-model-state-mutation.mjs`（8 个变异全部被捕获，1 个等价变异已标注）验证「模型已就绪时不下载」。
+
+`scripts/asr-status-pending-check.mjs`（24 项）与 `scripts/asr-status-pending-mutation.mjs`（8 个变异全部被捕获）验证「状态未知不得显示成未下载」这一组行为 —— 前端的 `statusLoaded` 守卫、后端的校验缓存、`asr_supported` 不碰模型文件、模型目录与配置同源。
+
+后端另有 `cargo test --lib`（120 项，含畸形文件防挂死与校验记录缓存）。
+
+### 诊断工具
+
+- `cargo run --release --example asr_probe -- <文件>` —— 端到端跑完整链路，绕开前端定位问题。
+- `cargo run --release --example probe_audio -- <文件>` —— 只看音轨能否解出（轨道信息 + 时长 + rms/peak），区分「容器读不了」与「音频里没人说话」。
 
 ## 配置落盘与窗口几何
 

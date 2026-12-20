@@ -52,6 +52,14 @@
         <!-- Subtitle overlay -->
         <div class="vp-subtitle" v-if="subtitleText">{{ subtitleText }}</div>
 
+        <!-- Subtitle auto-generation progress. Sits above the controls so it
+             never covers the seek bar; the video keeps playing meanwhile. -->
+        <div class="vp-asr" v-if="asrBusy">
+          <div class="vp-asr-label">正在识别字幕…{{ asrProgress.toFixed(0) }}%</div>
+          <div class="vp-asr-bar"><div class="vp-asr-fill" :style="{ width: asrProgress + '%' }"></div></div>
+        </div>
+        <div class="vp-asr-error" v-else-if="asrError">{{ asrError }}</div>
+
         <!-- Controls: the progress row is ALWAYS visible (so you can always see
              where you are and seek); only the button row auto-hides. -->
         <div
@@ -139,11 +147,14 @@
 <script setup>
 import { ref, computed, watch, onMounted, onBeforeUnmount } from "vue";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { loadConfig, saveConfig } from "../api.js";
-import { listDirectory, getParentDir, joinPath, openFile } from "../api.js";
+import { listDirectory, getParentDir, joinPath, openFile, readFilePreview } from "../api.js";
 import { matches, markHandled } from "../shortcuts.js";
 import { autoplayGate } from "../autoplayGate.js";
 import { createSubtitleGate, subtitleCandidates } from "../subtitleGate.js";
+import { createAsrGate, hasMatchingTrack } from "../asrGate.js";
+import { generateSubtitle, asrModelStatus } from "../asrApi.js";
 import { formatBytes as fmtSize, formatDuration as fmtTime } from "../format.js";
 import { videoReadyForPip, pipIntentLands, waitForVideoReady } from "../pipReady.js";
 
@@ -245,6 +256,53 @@ let trackCounter = 0;
 // external-only branch, which detects nothing but still changes the target and
 // therefore must invalidate whatever is still in flight.
 const subtitleGate = createSubtitleGate();
+
+// ── Subtitle auto-generation (local offline ASR) ──
+//
+// When enabled, previewing a video starts recognising its speech and writes a
+// same-named .srt next to it. The existing subtitle pipeline picks that file
+// up — `subtitleCandidates` matches the same stem — so no rendering code
+// changes.
+//
+// The recognition itself runs in the backend (it's CPU-bound and long), and
+// the result lands asynchronously. `asrGate` decides whether a finished
+// recognition may add its subtitle to THIS preview's track list.
+const asrGate = createAsrGate();
+// Whether the user turned auto-generation on (read from app-config.json).
+const asrAutoGenerate = ref(false);
+// Whether the model is downloaded and ready.
+const asrModelReady = ref(false);
+// Progress of the running recognition, 0..100. -1 means "not running".
+const asrProgress = ref(-1);
+// Unsubscribe handle for the progress event.
+let unlistenAsrProgress = null;
+// Message shown when recognition fails.
+const asrError = ref("");
+// Set while a recognition for the CURRENT file is running, so a second load
+// of the same file doesn't start a duplicate job.
+const asrRunningFor = ref("");
+
+const asrBusy = computed(() => asrProgress.value >= 0);
+
+// Read the two plugin settings. `asrAutoGenerate` decides whether to start
+// automatically; the model status decides whether we can.
+async function refreshAsrSettings() {
+  try {
+    const raw = await loadConfig("app-config");
+    if (typeof raw === "string" && raw) {
+      const c = JSON.parse(raw);
+      asrAutoGenerate.value = c?.asrAutoGenerate === true;
+    }
+  } catch {
+    /* keep the current value on failure */
+  }
+  try {
+    const st = await asrModelStatus();
+    asrModelReady.value = !!st?.installed;
+  } catch {
+    asrModelReady.value = false;
+  }
+}
 
 const selectedTrack = computed(() => subtitleTracks.value.find((t) => t.id === selectedTrackId.value) || null);
 const subtitleText = computed(() => {
@@ -557,10 +615,14 @@ async function detectSubtitles(token, filePath, base) {
 // (a .srt that yields no cues is not worth a track in the dropdown).
 async function readSubtitle(path, candidate) {
   try {
-    const url = convertFileSrc(path);
-    const res = await fetch(url);
-    if (!res.ok) throw new Error("HTTP " + res.status);
-    const text = await res.text();
+    // Read via the text-preview IPC, NOT fetch(convertFileSrc(path)). The asset
+    // protocol hands fetch a percent-encoded URL; on Windows a path containing
+    // spaces / CJK / '@' (e.g. "bei88@sis001@并不是用嘴...") comes back with a
+    // mangled name and fetch 404s — silently, so the track never appears. The
+    // IPC takes the raw path string and reads it as UTF-8 text on the Rust side,
+    // which is the same reliable path FilePreview.vue already uses for text.
+    const result = await readFilePreview(path, true);
+    const text = typeof result?.content === "string" ? result.content : "";
     const cues = parseSubtitle(text, candidate.ext);
     if (!cues.length) return null;
     return { label: candidate.name, cues, matched: candidate.matched };
@@ -568,6 +630,62 @@ async function readSubtitle(path, candidate) {
     console.error("load subtitle failed:", err);
     return null;
   }
+}
+
+// ── Subtitle auto-generation ──
+//
+// Start a recognition for the current video. The heavy lifting happens in the
+// backend; this function only kicks it off and reports the outcome.
+//
+// Two rules govern what happens when the result arrives:
+//   1. The .srt is written by the BACKEND, next to the video it belongs to.
+//      That happens regardless of whether the user still looks at that video —
+//      the file is that video's artefact and must not be thrown away.
+//   2. Adding the new subtitle to the TRACK LIST is gated: only the
+//      recognition that belongs to the file currently on screen may do it.
+//      Otherwise switching videos mid-recognition would leave video B showing
+//      video A's subtitles.
+// `asrToken` owns recognition ownership (asrGate); `subtitleToken` owns the
+// post-recognition re-detection (subtitleGate). They are DIFFERENT identities —
+// passing one for the other makes detectSubtitles fail its first `lands()` check
+// and silently drop the freshly written .srt.
+async function startAsr(asrToken, subtitleToken, filePath, base) {
+  if (!asrAutoGenerate.value || !asrModelReady.value) return;
+  // A subtitle for this video already exists → nothing to generate.
+  if (hasMatchingTrack(subtitleTracks.value, base)) return;
+  // A recognition for this exact file is already running.
+  if (asrRunningFor.value === filePath) return;
+  // The backend runs one recognition at a time; a second one would be
+  // rejected with an error the user can't act on.
+  if (asrBusy.value) return;
+
+  asrRunningFor.value = filePath;
+  asrError.value = "";
+
+  try {
+    await generateSubtitle(filePath);
+  } catch (err) {
+    console.error("subtitle generation failed:", err);
+    // A finished recognition (success OR failure) must always clear the
+    // progress strip. Leaving it >= 0 makes asrBusy stay true forever, which
+    // silently blocks auto-generation for every later video in this session.
+    asrProgress.value = -1;
+    // Only surface the error if the user is still looking at this video —
+    // a failure for a video they already navigated away from is noise.
+    if (asrGate.lands(asrToken)) {
+      asrError.value = String(err?.message || err);
+    }
+    asrRunningFor.value = "";
+    return;
+  }
+
+  asrRunningFor.value = "";
+  asrProgress.value = -1;
+
+  // The subtitle file now exists. Re-run detection so it shows up in the
+  // track dropdown — but only if this is still the file on screen.
+  if (!asrGate.lands(asrToken)) return;
+  await detectSubtitles(subtitleToken, filePath, base);
 }
 function triggerFilePick() { fileInput.value?.click(); }
 function onFilePicked(e) {
@@ -797,6 +915,9 @@ async function loadVideo() {
   // containers, which detect nothing: they still change the target, so a chain
   // still in flight for the PREVIOUS file must be invalidated.
   const token = subtitleGate.begin();
+  // Same reasoning for the recognition chain: a load for a new video must
+  // invalidate whatever recognition is still in flight for the previous one.
+  const asrToken = asrGate.begin();
   // Consume the autoplay authorisation FIRST — before the isExternalOnly
   // early-return below. This is the common entry of every load, so an
   // authorisation can never survive into a later, user-initiated selection.
@@ -813,6 +934,9 @@ async function loadVideo() {
   if (!isExternalOnly.value) {
     videoSrc.value = convertFileSrc(filePath);
     await detectSubtitles(token, filePath, base);
+    // Auto-generation runs AFTER detection so it can see whether a subtitle
+    // already exists (if one does, there's nothing to generate).
+    await startAsr(asrToken, token, filePath, base);
   }
 }
 
@@ -823,6 +947,18 @@ const mountedPath = props.filePath;
 
 onMounted(async () => {
   window.addEventListener("keydown", onKey, true);
+  // Subscribe to recognition progress before anything can start, so the
+  // progress bar doesn't miss the first event.
+  try {
+    unlistenAsrProgress = await listen("asr://recognition-progress", (evt) => {
+      asrProgress.value = Math.max(0, Math.min(100, evt.payload?.percent ?? 0));
+    });
+  } catch (e) {
+    console.error("failed to subscribe to asr progress:", e);
+  }
+  // The auto-generation switch lives in app-config.json; read it together
+  // with the model status so `startAsr` knows whether it may run.
+  await refreshAsrSettings();
   if (props.filePath) {
     // Load persisted config BEFORE loading the video, so that onLoadedMetadata
     // applies the saved speed/volume/mute to the first frames.
@@ -854,8 +990,15 @@ watch(
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onKey, true);
   cancelFrameWatch();
+  if (unlistenAsrProgress) {
+    unlistenAsrProgress();
+    unlistenAsrProgress = null;
+  }
   // Nothing still in flight may write into subtitleTracks after this point.
   subtitleGate.reset();
+  // Same for a recognition still in flight: it must not add its subtitle to
+  // a component that no longer exists.
+  asrGate.reset();
   // 元素即将从 DOM 移除，收回小窗；换片不会走到这里。
   closePip();
   if (videoEl.value) videoEl.value.pause();
@@ -990,6 +1133,52 @@ onBeforeUnmount(() => {
   line-height: 1.45;
   white-space: pre-wrap;
   text-shadow: 0 1px 3px #000, 0 0 4px #000;
+}
+
+/* Subtitle auto-generation progress — a thin strip above the controls. */
+.vp-asr {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 96px;
+  pointer-events: none;
+  background: rgba(0, 0, 0, 0.55);
+  border-radius: 4px;
+  padding: 5px 8px;
+}
+
+.vp-asr-label {
+  color: #fff;
+  font-size: 11px;
+  line-height: 1.4;
+  margin-bottom: 3px;
+}
+
+.vp-asr-bar {
+  height: 3px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.25);
+  overflow: hidden;
+}
+
+.vp-asr-fill {
+  height: 100%;
+  background: var(--accent, #4a9eff);
+  transition: width 0.2s;
+}
+
+.vp-asr-error {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 96px;
+  pointer-events: none;
+  background: rgba(0, 0, 0, 0.6);
+  border-radius: 4px;
+  padding: 5px 8px;
+  color: #ff9a9a;
+  font-size: 11px;
+  line-height: 1.4;
 }
 
 /* Controls */
