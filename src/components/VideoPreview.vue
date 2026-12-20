@@ -163,7 +163,7 @@ const props = defineProps({
   fileName: { type: String, required: true },
   fileBytes: { type: Number, default: 0 },
 });
-const emit = defineEmits(["close", "open-video", "navigate-list", "open-next"]);
+const emit = defineEmits(["close", "open-video", "navigate-list", "open-next", "subtitle-generated"]);
 
 // ── Persisted player configuration ──
 // Speed / volume / mute are remembered across ALL video previews. The config is
@@ -661,9 +661,19 @@ async function startAsr(asrToken, subtitleToken, filePath, base) {
 
   asrRunningFor.value = filePath;
   asrError.value = "";
+  // Show the progress strip the moment the task is launched, even at 0%.
+  // The backend only emits `recognition-progress` after the first audio
+  // segment is transcribed — on a long video that first event can be tens of
+  // seconds away (model load + decode), and since asrBusy is derived from
+  // asrProgress >= 0, leaving it at -1 means NO strip at all during that
+  // window. The frontend knows the job just started, so own that fact here
+  // instead of waiting for the backend to say so. Setting 0 also closes the
+  // asrBusy guard against a second launch in the meantime.
+  asrProgress.value = 0;
 
+  let srtPath;
   try {
-    await generateSubtitle(filePath);
+    srtPath = await generateSubtitle(filePath);
   } catch (err) {
     console.error("subtitle generation failed:", err);
     // A finished recognition (success OR failure) must always clear the
@@ -681,6 +691,14 @@ async function startAsr(asrToken, subtitleToken, filePath, base) {
 
   asrRunningFor.value = "";
   asrProgress.value = -1;
+
+  // The .srt is now on disk (a null path means the recognition was cancelled,
+  // so nothing was written). The file list on the source panel is a cached
+  // listing that won't pick up a new file on its own — ask the parent to
+  // refresh it. Deliberately NOT gated by asrGate.lands(): the file was written
+  // next to THIS video regardless of whether the user has since navigated
+  // away, so the list must reflect it even if the track dropdown no longer will.
+  if (srtPath) emit("subtitle-generated", { path: filePath });
 
   // The subtitle file now exists. Re-run detection so it shows up in the
   // track dropdown — but only if this is still the file on screen.

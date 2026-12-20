@@ -185,6 +185,7 @@
           @close="closePreview"
           @navigate-list="onNavigateList"
           @open-next="playNextVideo"
+          @subtitle-generated="onSubtitleGenerated"
         />
         <UnsupportedPreview
           v-else-if="previewVisible && previewPanel === 'left' && previewKind === 'unsupported'"
@@ -230,6 +231,7 @@
           @close="closePreview"
           @navigate-list="onNavigateList"
           @open-next="playNextVideo"
+          @subtitle-generated="onSubtitleGenerated"
         />
         <UnsupportedPreview
           v-else-if="previewVisible && previewPanel === 'right' && previewKind === 'unsupported'"
@@ -1261,6 +1263,21 @@ function onNavigateList(delta) {
   const source = previewPanel.value === "left" ? "right" : "left";
   const panel = source === "left" ? leftPanel.value : rightPanel.value;
   panel?.moveSelection?.(delta);
+}
+
+// VideoPreview generated a same-named .srt next to the video. That file lands
+// on disk while the source panel's listing is a cached snapshot, so it stays
+// invisible until refreshed. Refresh every panel currently showing that exact
+// directory — normally the source panel (the one the video was opened from),
+// but matching by directory also covers a video opened from a now-stale tab.
+// A search-results tab's currentPath is a pseudo-path and won't match, which
+// is correct: there is no single directory to re-list there.
+function onSubtitleGenerated(payload) {
+  const dir = normDir(parentDirOf(payload?.path));
+  if (!dir) return;
+  for (const panel of [leftPanel.value, rightPanel.value]) {
+    if (panel && normDir(panel.currentPath) === dir) panel.refresh?.();
+  }
 }
 
 function onPanelActivate(panelId) {
