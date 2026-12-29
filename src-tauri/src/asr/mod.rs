@@ -151,7 +151,7 @@ mod platform {
     pub fn generate_subtitle(
         _path: &str,
         _cancel: &AtomicBool,
-        _progress: impl Fn(f64, f64),
+        _progress: impl Fn(f64, f64, &str),
     ) -> Result<String, RecognizeError> {
         Err(RecognizeError::Failed("当前平台暂不支持语音识别".into()))
     }

@@ -88,8 +88,8 @@ console.log("== 变异：src/components/VideoPreview.vue（失败清进度）=="
 mutate(
   "catch 分支不清 asrProgress（失败后 asrBusy 卡死）",
   VUE,
-  "    asrProgress.value = -1;\n    // Only surface the error if the user is still looking at this video",
-  "    // Only surface the error if the user is still looking at this video"
+  "    asrProgress.value = -1;\n    asrStage.value = \"\";\n    // Only surface the error if the user is still looking at this video",
+  "    asrStage.value = \"\";\n    // Only surface the error if the user is still looking at this video"
 );
 
 console.log("== 变异：src/components/VideoPreview.vue（重新探测的 token 归属）==");

@@ -54,9 +54,13 @@
 
         <!-- Subtitle auto-generation progress. Sits above the controls so it
              never covers the seek bar; the video keeps playing meanwhile. -->
-        <div class="vp-asr" v-if="asrBusy">
-          <div class="vp-asr-label">正在识别字幕…{{ asrProgress.toFixed(0) }}%</div>
-          <div class="vp-asr-bar"><div class="vp-asr-fill" :style="{ width: asrProgress + '%' }"></div></div>
+        <div class="vp-asr" v-if="asrProgress >= 0">
+          <div class="vp-asr-label">
+            {{ asrStageLabel }}<span v-if="asrPercent">{{ asrPercent }}</span>
+          </div>
+          <div class="vp-asr-bar" :class="{ 'vp-asr-bar-pending': asrProgress <= 0 }">
+            <div class="vp-asr-fill" :style="{ width: asrProgress + '%' }"></div>
+          </div>
         </div>
         <div class="vp-asr-error" v-else-if="asrError">{{ asrError }}</div>
 
@@ -152,9 +156,10 @@ import { loadConfig, saveConfig } from "../api.js";
 import { listDirectory, getParentDir, joinPath, openFile, readFilePreview } from "../api.js";
 import { matches, markHandled } from "../shortcuts.js";
 import { autoplayGate } from "../autoplayGate.js";
-import { createSubtitleGate, subtitleCandidates } from "../subtitleGate.js";
+import { createSubtitleGate, subtitleCandidates, autoSelectTrackId } from "../subtitleGate.js";
 import { createAsrGate, hasMatchingTrack } from "../asrGate.js";
 import { generateSubtitle, asrModelStatus } from "../asrApi.js";
+import { asrStageLabelOf, formatAsrPercent, asrProgressBelongs } from "../asrProgress.js";
 import { formatBytes as fmtSize, formatDuration as fmtTime } from "../format.js";
 import { videoReadyForPip, pipIntentLands, waitForVideoReady } from "../pipReady.js";
 
@@ -272,17 +277,30 @@ const asrGate = createAsrGate();
 const asrAutoGenerate = ref(false);
 // Whether the model is downloaded and ready.
 const asrModelReady = ref(false);
-// Progress of the running recognition, 0..100. -1 means "not running".
+// Progress of the recognition for the file CURRENTLY on screen, 0..100.
+// -1 means no progress strip. Progress events are global and keep flowing for
+// a previous file's recognition after switching, so they must be filtered by
+// file ownership before writing here.
 const asrProgress = ref(-1);
+// Stage reported by the backend: extract / model / recognize.
+const asrStage = ref("");
+const asrStageLabel = computed(() => asrStageLabelOf(asrStage.value));
+const asrPercent = computed(() => formatAsrPercent(asrProgress.value));
 // Unsubscribe handle for the progress event.
 let unlistenAsrProgress = null;
 // Message shown when recognition fails.
 const asrError = ref("");
-// Set while a recognition for the CURRENT file is running, so a second load
-// of the same file doesn't start a duplicate job.
+// Full path of the file the backend is currently recognizing. Deliberately NOT
+// cleared on loadVideo(): the backend runs one job at a time, so after switch-
+// ing away the previous job still owns it until recognition-done. This is the
+// single source of truth for "backend is busy", decoupled from the on-screen
+// progress strip, which belongs only to the current file.
 const asrRunningFor = ref("");
+// Recognition deferred because the backend was still busy with a previous
+// file; re-launched automatically when that job finishes, if still on screen.
+let pendingAsr = null;
 
-const asrBusy = computed(() => asrProgress.value >= 0);
+const asrBusy = computed(() => !!asrRunningFor.value);
 
 // Read the two plugin settings. `asrAutoGenerate` decides whether to start
 // automatically; the model status decides whether we can.
@@ -602,10 +620,14 @@ async function detectSubtitles(token, filePath, base) {
     const tracks = [];
     for (const t of loaded) {
       const id = ++trackCounter;
-      tracks.push({ id, label: t.label, cues: t.cues });
-      if (t.matched || selectedTrackId.value === null) selectedTrackId.value = id;
+      tracks.push({ id, label: t.label, cues: t.cues, matched: t.matched });
     }
+    // Unmatched .srt files in the same folder belong to OTHER videos: keep
+    // them in the dropdown for manual picking, but never auto-display them
+    // (see ../subtitleGate.js `autoSelectTrackId`).
+    const keepId = selectedTrackId.value;
     subtitleTracks.value = tracks;
+    selectedTrackId.value = autoSelectTrackId(tracks, keepId);
   } catch (err) {
     console.error(err);
   }
@@ -655,20 +677,21 @@ async function startAsr(asrToken, subtitleToken, filePath, base) {
   if (hasMatchingTrack(subtitleTracks.value, base)) return;
   // A recognition for this exact file is already running.
   if (asrRunningFor.value === filePath) return;
-  // The backend runs one recognition at a time; a second one would be
-  // rejected with an error the user can't act on.
-  if (asrBusy.value) return;
+  // The backend runs one recognition at a time; a second invoke would fail with
+  // "已有识别任务在进行中". Queue this file instead and re-launch it as soon
+  // as the previous job finishes — switching away must not strand the new file.
+  if (asrBusy.value) {
+    pendingAsr = { asrToken, subtitleToken, filePath, base };
+    return;
+  }
 
   asrRunningFor.value = filePath;
   asrError.value = "";
   // Show the progress strip the moment the task is launched, even at 0%.
-  // The backend only emits `recognition-progress` after the first audio
-  // segment is transcribed — on a long video that first event can be tens of
-  // seconds away (model load + decode), and since asrBusy is derived from
-  // asrProgress >= 0, leaving it at -1 means NO strip at all during that
-  // window. The frontend knows the job just started, so own that fact here
-  // instead of waiting for the backend to say so. Setting 0 also closes the
-  // asrBusy guard against a second launch in the meantime.
+  // The backend reports stages, but there is still a gap before the first
+  // event arrives. The frontend knows the job just started, so own that fact
+  // here instead of waiting for the backend to say so.
+  asrStage.value = "extract";
   asrProgress.value = 0;
 
   let srtPath;
@@ -677,20 +700,23 @@ async function startAsr(asrToken, subtitleToken, filePath, base) {
   } catch (err) {
     console.error("subtitle generation failed:", err);
     // A finished recognition (success OR failure) must always clear the
-    // progress strip. Leaving it >= 0 makes asrBusy stay true forever, which
-    // silently blocks auto-generation for every later video in this session.
+    // progress strip and the backend lock. Leaving them set silently blocks
+    // auto-generation for every later video in this session.
     asrProgress.value = -1;
+    asrStage.value = "";
     // Only surface the error if the user is still looking at this video —
     // a failure for a video they already navigated away from is noise.
     if (asrGate.lands(asrToken)) {
       asrError.value = String(err?.message || err);
     }
     asrRunningFor.value = "";
+    runPendingAsr();
     return;
   }
 
   asrRunningFor.value = "";
   asrProgress.value = -1;
+  asrStage.value = "";
 
   // The .srt is now on disk (a null path means the recognition was cancelled,
   // so nothing was written). The file list on the source panel is a cached
@@ -700,10 +726,25 @@ async function startAsr(asrToken, subtitleToken, filePath, base) {
   // away, so the list must reflect it even if the track dropdown no longer will.
   if (srtPath) emit("subtitle-generated", { path: filePath });
 
+  // The backend lock is free now. If the user switched to another video while
+  // this recognition was running, launch its deferred recognition here. This
+  // runs before the gate check below so we don't have to alter that guard.
+  runPendingAsr();
+
   // The subtitle file now exists. Re-run detection so it shows up in the
   // track dropdown — but only if this is still the file on screen.
   if (!asrGate.lands(asrToken)) return;
   await detectSubtitles(subtitleToken, filePath, base);
+}
+// Launch a recognition deferred while the backend was still finishing a
+// previous file. Object-identity gate guarantees A→B→A cannot revive a stale
+// job: only the token of the file still on screen passes lands().
+function runPendingAsr() {
+  const p = pendingAsr;
+  pendingAsr = null;
+  if (p && asrGate.lands(p.asrToken)) {
+    startAsr(p.asrToken, p.subtitleToken, p.filePath, p.base);
+  }
 }
 function triggerFilePick() { fileInput.value?.click(); }
 function onFilePicked(e) {
@@ -949,6 +990,13 @@ async function loadVideo() {
   videoTime.value = 0;
   duration.value = 0;
   playing.value = false;
+  // Clear the on-screen progress/stage/error for the previous file. Do NOT
+  // clear asrRunningFor: the backend may still be recognizing the previous
+  // file, and that occupancy must survive the switch (see asrBusy).
+  asrProgress.value = -1;
+  asrStage.value = "";
+  asrError.value = "";
+  pendingAsr = null;
   if (!isExternalOnly.value) {
     videoSrc.value = convertFileSrc(filePath);
     await detectSubtitles(token, filePath, base);
@@ -969,6 +1017,11 @@ onMounted(async () => {
   // progress bar doesn't miss the first event.
   try {
     unlistenAsrProgress = await listen("asr://recognition-progress", (evt) => {
+      // Progress events are global: recognition of the previous video keeps
+      // running after switching, and its events must not drive the strip for
+      // the file now on screen.
+      if (!asrProgressBelongs(evt.payload, props.filePath, props.fileName, asrRunningFor.value)) return;
+      asrStage.value = String(evt.payload?.stage || "");
       asrProgress.value = Math.max(0, Math.min(100, evt.payload?.percent ?? 0));
     });
   } catch (e) {
@@ -1017,6 +1070,7 @@ onBeforeUnmount(() => {
   // Same for a recognition still in flight: it must not add its subtitle to
   // a component that no longer exists.
   asrGate.reset();
+  pendingAsr = null;
   // 元素即将从 DOM 移除，收回小窗；换片不会走到这里。
   closePip();
   if (videoEl.value) videoEl.value.pause();
@@ -1172,6 +1226,10 @@ onBeforeUnmount(() => {
   margin-bottom: 3px;
 }
 
+.vp-asr-label span {
+  margin-left: 6px;
+}
+
 .vp-asr-bar {
   height: 3px;
   border-radius: 2px;
@@ -1183,6 +1241,18 @@ onBeforeUnmount(() => {
   height: 100%;
   background: var(--accent, #4a9eff);
   transition: width 0.2s;
+}
+
+/* 阶段进度未到 1% 时给一条流动的亮带，避免 0% 看起来像卡死。 */
+.vp-asr-bar-pending .vp-asr-fill {
+  width: 28% !important;
+  opacity: 0.85;
+  animation: vp-asr-slide 1.2s ease-in-out infinite;
+}
+
+@keyframes vp-asr-slide {
+  0%   { transform: translateX(-100%); }
+  100% { transform: translateX(360%); }
 }
 
 .vp-asr-error {

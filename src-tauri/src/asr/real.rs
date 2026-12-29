@@ -18,12 +18,13 @@ use super::RecognizeError;
 /// 返回写出的字幕文件路径。同名 `.srt` 已存在时直接返回该路径（不覆盖用户
 /// 文件）—— 前端的「已存在同名字幕则跳过」判断也在同一层生效。
 ///
-/// `cancel` 在识别循环里检查；`progress` 每处理完一个语音段回调一次，
-/// 参数是「已处理秒数」与「音频总时长」。
+/// `cancel` 在识别循环里检查；`progress` 回调参数是「已处理秒数」「音频总时长」
+/// 与当前阶段（`extract` / `model` / `recognize`），让前端在长耗时的解码与模型
+/// 加载阶段也能给出反馈，而不是一直卡在 0%。
 pub fn generate_subtitle(
     video_path: &str,
     cancel: &AtomicBool,
-    progress: impl Fn(f64, f64),
+    progress: impl Fn(f64, f64, &str),
 ) -> Result<String, RecognizeError> {
     let video = Path::new(video_path);
     if !video.exists() {
@@ -39,13 +40,19 @@ pub fn generate_subtitle(
         return Err(RecognizeError::Failed("语音识别模型尚未下载完成".into()));
     }
 
+    // 音轨解码 + 重采样可能持续几十秒到几分钟，先报一次阶段，前端不再停在一个死 0%。
+    progress(0.0, 0.0, "extract");
     let audio = audio::extract(video)?;
     if audio.samples.is_empty() {
         return Err(RecognizeError::Failed("该视频没有可识别的音轨".into()));
     }
 
+    // 紧接其后的 get_engine() 首次要加载 ~239 MB 的 ONNX 模型，同样可能很慢。
     let duration = audio.duration_secs;
-    let cues = recognize::recognize(&audio, cancel, |seconds| progress(seconds, duration))?;
+    progress(0.0, duration, "model");
+    let cues = recognize::recognize(&audio, cancel, |seconds, stage| {
+        progress(seconds, duration, stage)
+    })?;
     if cues.is_empty() {
         return Err(RecognizeError::Failed(
             "未能从该视频中识别出语音内容".into(),

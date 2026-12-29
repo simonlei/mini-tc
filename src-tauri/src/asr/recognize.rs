@@ -140,7 +140,7 @@ pub fn reset_engine() {
 pub fn recognize(
     audio: &Audio,
     cancel: &AtomicBool,
-    mut progress: impl FnMut(f64),
+    mut progress: impl FnMut(f64, &str),
 ) -> Result<Vec<Cue>, RecognizeError> {
     get_engine().map_err(RecognizeError::Failed)?;
 
@@ -152,7 +152,8 @@ pub fn recognize(
         .ok_or_else(|| RecognizeError::Failed("识别引擎未就绪".into()))?;
     let sample_rate = audio.sample_rate as i32;
     let mut cues: Vec<Cue> = Vec::new();
-    // 已处理的音频位置（秒），用来算进度百分比。
+    // 已处理的音频位置（秒），用来算进度百分比。取单调最大值：VAD 扫描位置
+    // 与已解码语音段的结束位置可能交错，回退会让进度条倒着走。
     let mut processed = 0.0f64;
 
     // VAD 是全局单例、跨文件复用。`flush()` 只把尾部语音推出，不清零内部
@@ -160,9 +161,13 @@ pub fn recognize(
     // 视频的累计位置继续（实测：16 秒视频之后的字幕时间戳从 16.3s 起），
     // 批量识别时偏移会一路累加到几分钟。每次识别开头必须清零。
     engine.vad.reset();
+    progress(0.0, "recognize");
 
-    // 按 window_size 分块喂入 VAD —— 见模块注释里的关键约束。
-    for chunk in audio.samples.chunks(VAD_WINDOW) {
+    // 每喂入约 1 秒音频就报一次进度。旧实现只在 VAD 切出语音段并解码完成后
+    // 才回调，长视频开头若有一段静音、或音轨解码/模型加载很慢，前端就一直
+    // 停在 0% 看不出是在工作还是卡死了。
+    let report_every_chunks = (audio.sample_rate as usize / VAD_WINDOW).max(1);
+    for (i, chunk) in audio.samples.chunks(VAD_WINDOW).enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(RecognizeError::Cancelled);
         }
@@ -175,6 +180,13 @@ pub fn recognize(
             &mut progress,
             cancel,
         )?;
+        if i % report_every_chunks == 0 {
+            let scanned = (i * VAD_WINDOW) as f64 / sample_rate as f64;
+            if scanned > processed {
+                processed = scanned;
+                progress(processed, "recognize");
+            }
+        }
     }
 
     // 末尾必须 flush，否则最后一段不会出来。
@@ -197,7 +209,7 @@ fn drain_segments(
     sample_rate: i32,
     cues: &mut Vec<Cue>,
     processed: &mut f64,
-    progress: &mut impl FnMut(f64),
+    progress: &mut impl FnMut(f64, &str),
     cancel: &AtomicBool,
 ) -> Result<(), RecognizeError> {
     while let Some(seg) = engine.vad.front() {
@@ -229,8 +241,8 @@ fn drain_segments(
             });
         }
 
-        *processed = start + duration;
-        progress(*processed);
+        *processed = (*processed).max(start + duration);
+        progress(*processed, "recognize");
     }
     Ok(())
 }

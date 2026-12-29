@@ -30,8 +30,8 @@ fn main() {
     let cancel = AtomicBool::new(false);
     let started = std::time::Instant::now();
 
-    match mini_tc_lib::asr::generate_subtitle(&path, &cancel, |seconds, duration| {
-        println!("  进度 {seconds:.1}s / {duration:.1}s");
+    match mini_tc_lib::asr::generate_subtitle(&path, &cancel, |seconds, duration, stage| {
+        println!("  [{stage}] 进度 {seconds:.1}s / {duration:.1}s");
     }) {
         Ok(srt) => {
             println!("OK 字幕文件: {srt}");

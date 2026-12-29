@@ -53,6 +53,10 @@ pub struct RecognitionProgress {
     pub percent: f64,
     /// 正在处理的文件名。
     pub file: String,
+    /// 正在处理的完整路径，供前端按文件归属过滤进度事件（换片时旧识别仍在跑）。
+    pub path: String,
+    /// 当前阶段：extract（提取音频）/ model（加载模型）/ recognize（识别中）。
+    pub stage: String,
 }
 
 /// 识别结束。
@@ -225,7 +229,7 @@ fn run_recognition(
     file_name: String,
     cancel: Arc<AtomicBool>,
 ) {
-    let result = super::generate_subtitle(&path, &cancel, |seconds, duration| {
+    let result = super::generate_subtitle(&path, &cancel, |seconds, duration, stage| {
         let percent = if duration > 0.0 {
             (seconds / duration * 100.0).clamp(0.0, 100.0)
         } else {
@@ -238,6 +242,8 @@ fn run_recognition(
                 duration,
                 percent,
                 file: file_name.clone(),
+                path: path.clone(),
+                stage: stage.to_string(),
             },
         );
     });
