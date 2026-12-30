@@ -93,6 +93,28 @@ export function subtitleCandidates(entries, base, subExts) {
     .sort((a, b) => (b.matched ? 1 : 0) - (a.matched ? 1 : 0) || a.name.localeCompare(b.name));
 }
 
+/**
+ * 从一次探测得到的轨道列表里挑出「默认展示」的一条。
+ *
+ * 只有与当前视频同名（`matched`）的字幕可以自动展示。同目录里其它视频的
+ * .srt 会留在下拉框里供用户手动选择，但绝不自动铺到当前画面上 —— 当前视频
+ * 正在做 ASR 识别时还没有自己的 .srt，旧实现会在 `selectedTrackId === null`
+ * 时退而选中第一条未命中轨道，于是画面上出现邻视频的字幕。
+ *
+ * 若本批轨道没有 matched 项，只保留用户此前手动选过、且仍在这批轨道里的
+ * 那一条；否则返回 null（下拉框停在「无字幕」）。
+ *
+ * @param {Array<{id: number, matched: boolean}>} tracks 已排序的轨道列表
+ * @param {number|null} previousId 探测前用户选中的轨道 id
+ * @returns {number|null} 应自动选中的轨道 id
+ */
+export function autoSelectTrackId(tracks, previousId = null) {
+  const list = Array.isArray(tracks) ? tracks : [];
+  const firstMatched = list.find((t) => t && t.matched);
+  if (firstMatched) return firstMatched.id;
+  return list.some((t) => t && t.id === previousId) ? previousId : null;
+}
+
 // "archive.tar.gz" → "gz"; no dot at all → "" (a file named "README" has no
 // extension, and must not be treated as one).
 function extOf(name) {

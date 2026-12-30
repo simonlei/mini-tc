@@ -460,6 +460,23 @@ console.log("\n== 静态断言：VideoPreview.vue 的调用点真的守住了 ==
   check("mountedPath 在 onMounted 之前同步捕获",
     src.indexOf("const mountedPath = props.filePath") >= 0 &&
     src.indexOf("const mountedPath = props.filePath") < src.indexOf("onMounted("));
+
+  // ⑧ readSubtitle 走 IPC 文本读取，不能用 fetch(convertFileSrc(path))。
+  //    病根：asset URL 把路径塞进 URL，路径里的 '@'（如 bei88@sis001@…）在
+  //    URL 语法中是 userinfo 分隔符，含空格 / CJK 的路径被编码后 fetch 404，
+  //    而 catch 只 console.error 后返回 null —— 字幕文件在、轨道却空。
+  //    readFilePreview(path, true) 把原始路径字符串交给 Rust 按 UTF-8 读，
+  //    是 FilePreview.vue 读中文文本已在用的可靠通道。
+  const rs = fn("readSubtitle")?.body || "";
+  check("readSubtitle 块抽到了", rs.length > 0);
+  check("readSubtitle 用 readFilePreview(path, true) 读文本",
+    /readFilePreview\(\s*path\s*,\s*true\s*\)/.test(rs));
+  check("readSubtitle 从 content 取文本",
+    /result\?\.content|result\.content/.test(rs));
+  check("readSubtitle 不再用 fetch(convertFileSrc(...))",
+    !/\bfetch\s*\(/.test(rs) && !/convertFileSrc\s*\(/.test(rs));
+  check("readSubtitle 已 import readFilePreview",
+    /import\s*\{[^}]*readFilePreview[^}]*\}\s*from\s*["']\.\.\/api\.js["']/.test(src));
 }
 
 console.log(`\n${passed} passed / ${failed} failed`);

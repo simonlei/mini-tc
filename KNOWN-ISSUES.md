@@ -48,6 +48,51 @@ Error failed to bundle project: `http status: 504`
 
 若将来上游修好了（bundler 自带重试），可以删掉这个预取步骤；判断依据是 `release.yml` 里不再出现 `Verifying NSIS package`。
 
+## 字幕自动生成暂不支持 macOS 与 Linux
+
+**平台**：macOS / Linux
+**状态**：2026-12-20 判定本期不做，代码结构已为将来预留
+
+### 现象
+
+「配置 → 插件设置」里的字幕自动生成只在 Windows 可用。macOS 与 Linux 上：
+
+- 构建正常，不影响任何现有功能，二进制体积与之前完全一致（依赖已用 target 限定排除）；
+- 命令照常注册，但调用会返回「当前平台暂不支持语音识别」；
+- 前端用 `asr_supported()` 隐藏入口，用户看不到相关设置项。
+
+### 原因
+
+macOS 有四条**已确认的硬伤**（不是「可能有风险」）：
+
+1. **release 构建链接失败。** Rust 链接时传 `-nodefaultlibs`，clang 的 `libclang_rt.osx.a` 不会自动加入；而 onnxruntime 的 CoreML 代码含 `@available` 检查，会降级为对 `___isPlatformVersionAtLeast` 的调用。Rust std 自 1.91 起提供该符号的弱定义，但 release profile 的 LTO 会丢弃未被 Rust 代码引用的弱定义 —— 于是 **dev 构建能过、release 构建报 undefined symbol**。多个 ONNX Runtime + Rust 项目（docling-onnx、ort-sys、aidaemon、omnimem）都踩到过并各自写了 build.rs 绕过。
+2. **sherpa-onnx-sys 自己不补这些链接项。** 它的 build.rs 在 macOS 上只加 `c++` 与 `Foundation`，不加 `CoreML` 框架、不加 `clang_rt.osx`。绕开第 1 条需要我们自己写 build.rs，并处理 `cargo:rustc-link-arg` 不传递给依赖包的问题。
+3. **运行时 libc++ 符号缺失。** 静态链接把 onnxruntime 的 C++ 代码编进可执行文件，其中可能调用只有较新 macOS 的 libc++ 才有的符号（如 `std::to_chars(double)` 需 macOS 13.3+）。表现为旧系统上启动即崩（`Namespace DYLD, Code 4 Symbol missing`）。
+4. **官方预编译归档不含 CoreML EP。** 即使修好链接也只能跑 CPU，且 arm64 slice 继承 universal2 构建的 ONNX Runtime，实测比 arm64-only 慢约 3 倍。
+
+Linux 没有链接层面的硬伤，但项目的发布矩阵本来就不含 Linux（只有 macOS 双架构 + Windows），本期不验证。
+
+### 验证经过
+
+- 用 `cargo metadata --filter-platform x86_64-apple-darwin` 解析同一份 `Cargo.toml`，确认 macOS 的依赖树里不含 `sherpa-onnx` / `sherpa-onnx-sys` / `symphonia` —— 这正是「不会下载 130 MB 归档、onnxruntime 不进二进制」的依据。
+- 读了 `sherpa-onnx-sys` 的 build.rs 源码，确认它在 macOS 上的链接指令只有 `c++` 与 `Foundation`。
+- 查了多个相邻项目的 ADR 与 issue，交叉印证第 1、3 条。
+
+### 结论
+
+本期只做 Windows。macOS 的支持需要额外一轮专门的链接与兼容性工作（大致是补 build.rs 的三条链接指令 + 明确最低系统版本 + 三个平台重新验证）。
+
+### 变通
+
+无 —— 该功能在 macOS / Linux 上不存在，其它功能不受影响。
+
+代码结构已为将来预留：`src-tauri/src/asr/mod.rs` 用 `#[cfg(windows)]` / `#[cfg(not(windows))]` 分成 `real.rs` 与 `platform` stub 两支。将来支持 macOS 时，需要改的是：
+
+1. 把 `[target.'cfg(windows)'.dependencies]` 改成包含 macOS；
+2. 在 `src-tauri/build.rs` 补 `libclang_rt.osx` 与 `framework=CoreML` 的链接指令（用 `cc --print-resource-dir` 找路径）；
+3. 替换掉 `platform` stub 的实现；
+4. 重新验证三个平台的链接与体积。
+
 ## 画中画小窗标题无法改成文件名
 
 **平台**：Windows / WebView2（Chromium）

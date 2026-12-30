@@ -180,6 +180,19 @@ mutate(
   VUE, "      if (!subtitleGate.lands(token)) return;\n      if (track) loaded.push(track);", "      if (track) loaded.push(track);"
 );
 
+// ⑧ readSubtitle 的读取通道：IPC 读回退成 fetch(convertFileSrc) —— 原 bug。
+mutate(
+  "readSubtitle 回退成 fetch(convertFileSrc(path))",
+  VUE, "    const result = await readFilePreview(path, true);",
+  "    const result = await fetch(convertFileSrc(path));"
+);
+
+mutate(
+  "readSubtitle 不再从 content 取文本（恒空，字幕全丢）",
+  VUE, "    const text = typeof result?.content === \"string\" ? result.content : \"\";",
+  "    const text = \"\";"
+);
+
 console.log(`\n${caught} caught / ${equivalent} survived / ${failed} anchor-miss`);
 if (failed > 0) process.exit(1);
 process.exit(equivalent === 0 ? 0 : 2);

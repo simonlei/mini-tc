@@ -37,6 +37,10 @@
             <span class="check-mark"></span>
             <span>快捷键设置</span>
           </div>
+          <div class="menu-option" @click="openPluginSettings(); configMenuOpen = false">
+            <span class="check-mark"></span>
+            <span>插件设置</span>
+          </div>
         </div>
       </div>
       <div class="menu-item" @click="openSearch">
@@ -115,6 +119,14 @@
       @save="onShortcutsSave"
     />
 
+    <!-- Plugin settings (字幕自动生成等) -->
+    <PluginSettingsDialog
+      v-if="pluginSettingsVisible"
+      :values="appConfig"
+      @close="onPluginSettingsClose"
+      @save="onPluginSettingsSave"
+    />
+
     <!-- Recursive file search (Total Commander's Alt+F7) -->
     <SearchDialog
       v-if="searchVisible"
@@ -173,6 +185,7 @@
           @close="closePreview"
           @navigate-list="onNavigateList"
           @open-next="playNextVideo"
+          @subtitle-generated="onSubtitleGenerated"
         />
         <UnsupportedPreview
           v-else-if="previewVisible && previewPanel === 'left' && previewKind === 'unsupported'"
@@ -218,6 +231,7 @@
           @close="closePreview"
           @navigate-list="onNavigateList"
           @open-next="playNextVideo"
+          @subtitle-generated="onSubtitleGenerated"
         />
         <UnsupportedPreview
           v-else-if="previewVisible && previewPanel === 'right' && previewKind === 'unsupported'"
@@ -295,6 +309,7 @@ import UnsupportedPreview from "./components/UnsupportedPreview.vue";
 import SettingsDialog from "./components/SettingsDialog.vue";
 import GeneralSettingsDialog from "./components/GeneralSettingsDialog.vue";
 import ShortcutsDialog from "./components/ShortcutsDialog.vue";
+import PluginSettingsDialog from "./components/PluginSettingsDialog.vue";
 import SearchDialog from "./components/SearchDialog.vue";
 import DedupDialog from "./components/DedupDialog.vue";
 import BatchRenameDialog from "./components/BatchRenameDialog.vue";
@@ -398,6 +413,31 @@ const generalSettingsVisible = ref(false);
 // a matching starting value (otherwise the window would briefly act as if the
 // option were off).
 const appConfig = ref({ videoPreviewAlwaysOnTop: false });
+
+// ── Plugin settings dialog ──
+//
+// 插件设置目前只有「字幕生成」一项（本地离线语音识别）。它与通用设置
+// 分开成页：通用设置管的是应用级开关，插件设置管的是需要下载资源、
+// 有独立状态的扩展功能。
+//
+// 两个开关（asrEnabled / asrAutoGenerate）存在同一份 app-config.json 里。
+const pluginSettingsVisible = ref(false);
+
+function openPluginSettings() {
+  helpMenuOpen.value = false;
+  configMenuOpen.value = false;
+  pluginSettingsVisible.value = true;
+}
+
+function onPluginSettingsClose() {
+  pluginSettingsVisible.value = false;
+}
+
+function onPluginSettingsSave(values) {
+  pluginSettingsVisible.value = false;
+  appConfig.value = { ...appConfig.value, ...values };
+  saveAppConfig();
+}
 
 // Rows whose keys start with this prefix belong to viewState.js
 // (~/.minitc/view-state.json), everything else to app-config.json. Keeping the
@@ -1223,6 +1263,21 @@ function onNavigateList(delta) {
   const source = previewPanel.value === "left" ? "right" : "left";
   const panel = source === "left" ? leftPanel.value : rightPanel.value;
   panel?.moveSelection?.(delta);
+}
+
+// VideoPreview generated a same-named .srt next to the video. That file lands
+// on disk while the source panel's listing is a cached snapshot, so it stays
+// invisible until refreshed. Refresh every panel currently showing that exact
+// directory — normally the source panel (the one the video was opened from),
+// but matching by directory also covers a video opened from a now-stale tab.
+// A search-results tab's currentPath is a pseudo-path and won't match, which
+// is correct: there is no single directory to re-list there.
+function onSubtitleGenerated(payload) {
+  const dir = normDir(parentDirOf(payload?.path));
+  if (!dir) return;
+  for (const panel of [leftPanel.value, rightPanel.value]) {
+    if (panel && normDir(panel.currentPath) === dir) panel.refresh?.();
+  }
 }
 
 function onPanelActivate(panelId) {
