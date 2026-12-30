@@ -2,7 +2,7 @@ name: Sync from CNB and Release
 
 # 从 CNB 远程（cnb.cool，源码主仓库）拉取最新代码，同步到 GitHub 镜像，
 # 然后按当前最新版本自动递增（小版本 +1）创建并推送 vX.Y.Z 标签，
-# 从而触发 .github/workflows/release.yml 完成三平台构建与发布。
+# 从而触发 .github/workflows/release.yml 按其构建矩阵发布。
 #
 # 触发：Actions 页面手动运行（workflow_dispatch）。
 #   可选填 version 显式指定版本（如 v0.1.9）；留空则自动取最新标签补丁号 +1。

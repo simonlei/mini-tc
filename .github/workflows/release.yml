@@ -1,6 +1,6 @@
 name: Release
 
-# 构建 MiniTC 发布版本：Windows + macOS 安装包 + Tauri 更新器签名 (latest.json)
+# 构建 MiniTC 发布版本：Windows 安装包 + Tauri 更新器签名 (latest.json)
 # + 每个 Release 资产的 SHA256 校验和。
 #
 # 触发：
@@ -47,12 +47,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
-            args: '--target aarch64-apple-darwin'
-            rust_target: aarch64-apple-darwin
-          - platform: macos-latest
-            args: '--target x86_64-apple-darwin'
-            rust_target: x86_64-apple-darwin
+          # GitHub macOS runner 资源不足，暂时停用；恢复时取消下方两项的注释。
+          # - platform: macos-latest
+          #   args: '--target aarch64-apple-darwin'
+          #   rust_target: aarch64-apple-darwin
+          # - platform: macos-latest
+          #   args: '--target x86_64-apple-darwin'
+          #   rust_target: x86_64-apple-darwin
           - platform: windows-latest
             args: ''
             rust_target: ''
@@ -147,7 +148,7 @@ jobs:
           gh release upload "$TAG" "$ASSET" --repo "$GITHUB_REPOSITORY" --clobber
           echo "Uploaded portable binary: $ASSET"
 
-  # 所有平台更新通道同步到 S3：等 release 矩阵（Win/mac）全部完成后，
+  # 所有平台更新通道同步到 S3：等 release 矩阵全部完成后，
   # 从 GitHub Release 按 latest.json 实际引用拉取更新包，改写全部平台 URL 为
   # 公开访问地址，再用 aws s3 cli 上传（Windows/macOS 走同一通道）。
   # gh、jq、AWS CLI v2 为 ubuntu-22.04 runner 预装，无需额外安装。
@@ -258,7 +259,7 @@ jobs:
           echo "Synced all-platform updater artifacts to S3: $UPDATER_PUBLIC_BASE"
 
   # 为 Release 上的每个资产生成 .sha256 + 一份汇总，供下载后核对字节。
-  # 必须等 release 矩阵全部完成：三个平台并行发版，提前跑会漏掉尚未上传的资产。
+  # 必须等 release 矩阵全部完成，提前跑会漏掉尚未上传的资产。
   checksums:
     needs: release
     permissions:
