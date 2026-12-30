@@ -177,7 +177,7 @@ npx tauri dev
 3. GitHub Actions 构建 Windows / macOS / Linux 安装包，发布到 [GitHub Releases](https://github.com/simonlei/mini-tc/releases)，并生成带签名的更新清单。
 4. 已安装的用户下次启动时会被询问是否安装；也可以在 **帮助 → 检查更新** 里手动升级。
 
-本地构建与签名密钥的命令见 [INTERNALS.md](INTERNALS.md)。
+本地构建与签名密钥的命令见 [INTERNALS.md](INTERNALS.md)。别的 Tauri 项目要接同一套自动更新，按 [docs/接入自动更新.md](docs/接入自动更新.md) 做。
 
 ## 已知问题与限制
 
